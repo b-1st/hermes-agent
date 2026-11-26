@@ -442,6 +442,13 @@ def _kb_completed(task, payload: dict, title: str) -> str:
 
 
 def _kb_timed_out(task, payload: dict, title: str) -> str:
+    # An iteration-budget exhaustion carries no wall-clock limit (limit_seconds is
+    # 0); showing "max_runtime=0s" hid the real cause. Report the iteration budget.
+    iterations = payload.get("limit_iterations")
+    if iterations:
+        used = payload.get("budget_used")
+        budget = f"{used}/{iterations} iterations" if used else f"{iterations} iterations"
+        return f" timed out (iteration budget {budget}); will retry"
     with contextlib.suppress(TypeError, ValueError):
         return f" timed out (max_runtime={int(payload.get('limit_seconds') or 0)}s); will retry"
     return " timed out (max_runtime=0s); will retry"

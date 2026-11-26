@@ -74,7 +74,18 @@ def _record_kanban_budget_exhausted(
                 outcome="timed_out",
                 release_claim=True,
                 end_run=True,
-                event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
+                event_payload_extra={
+                    "budget_used": api_call_count,
+                    "budget_max": max_iterations,
+                    # The notifier renders "max_runtime=<limit_seconds>s". An
+                    # iteration-budget exhaustion has no wall-clock limit, so the
+                    # field was missing and the notification claimed "max_runtime=0s".
+                    # Report the iteration budget instead, in the field the notifier
+                    # already reads.
+                    "limit_seconds": 0,
+                    "limit_kind": "iterations",
+                    "limit_iterations": max_iterations,
+                },
             )
         finally:
             with suppress(Exception):

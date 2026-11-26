@@ -147,12 +147,97 @@ def test_normalize_parses_string_envelope_single_dict():
         ({"calls": [{"name": "x", "arguments": 42}]}, "must be an object"),
         ({"calls": "nope"}, "not valid JSON"),
         ({"calls": json.dumps({"query": "x"})}, "requires a 'name'"),
+        ({"calls": [{"name": ["ask_agent", "firecrawl"], "arguments": {}}]}, "single tool name string"),
+        ({"calls": [{"name": {"tool": "ask_agent"}, "arguments": {}}]}, "single tool name string"),
     ],
 )
 def test_normalize_rejects_malformed_batches(bad, expected_fragment):
     entries, err = normalize_tool_call_entries(bad)
     assert entries == []
     assert expected_fragment in (err or "")
+
+
+def test_normalize_list_name_error_shows_split_entries():
+    """A list in the name slot must show the valid shape, not just reject it.
+
+    The generic "not a known tool name" answer hid the mistake (a model re-sent the
+    identical malformed batch eight times), so the rejection echoes one call entry
+    per name and says where the target belongs.
+    """
+    entries, err = normalize_tool_call_entries(
+        {"calls": [{"name": ["ask_agent", "firecrawl"], "arguments": {}}]}
+    )
+    assert entries == []
+    assert "not a list" in err
+    assert '"ask_agent"' in err and '"firecrawl"' in err
+    assert "arguments" in err
+
+
+def test_normalize_list_name_error_shows_one_valid_batch():
+    """The example must itself be a valid payload.
+
+    An earlier version showed two separate ``{"calls":[...]}`` blocks joined by a
+    space — a second batch rather than one batch — so a model copying it produced a
+    malformed call again. The example is now a single array with one entry per tool.
+    """
+    _entries, err = normalize_tool_call_entries(
+        {"calls": [{"name": ["ask_agent", "firecrawl"], "arguments": {}}]}
+    )
+    assert err is not None
+    assert '{"calls": [' in err
+    # exactly one opening of the calls array
+    assert err.count('"calls": [') == 1
+    assert err.count('"name":') == 2
+    # and it parses as JSON once the {...} placeholder is filled in
+    example = err[err.index('{"calls": [') :]
+    example = example[: example.rindex("}") + 1]
+    example = example.replace("{...}", "{}")
+    parsed = json.loads(example)
+    assert [c["name"] for c in parsed["calls"]] == ["ask_agent", "firecrawl"]
+
+
+def test_normalize_wrapped_list_name_error_names_the_tools():
+    """A list wrapped in an object must be rejected just as loudly.
+
+    Observed in a real worker: the model emitted
+    ``{"name": {"item": ["ask_agent", "firecrawl"]}}``. The generic branch mentioned
+    neither the tools nor the fact that a container had been used, so the model
+    repeated the mistake instead of splitting it into separate entries.
+    """
+    _entries, err = normalize_tool_call_entries(
+        {"calls": [{"name": {"item": ["ask_agent", "firecrawl"]}, "arguments": {}}]}
+    )
+    assert err is not None
+    assert "not a dict" in err
+    assert '"ask_agent"' in err and '"firecrawl"' in err
+    assert err.count('"calls": [') == 1
+
+
+def test_normalize_wrapped_list_name_error_dedupes_repeated_tools():
+    """A wrapped list can name the same tool twice — echo it once.
+
+    Observed: ``{"name": [{"item": ["ask_agent", "firecrawl"]}, "firecrawl"]}``.
+    Echoing both occurrences told the model to call firecrawl twice.
+    """
+    _entries, err = normalize_tool_call_entries(
+        {"calls": [{"name": [{"item": ["ask_agent", "firecrawl"]}, "firecrawl"], "arguments": {}}]}
+    )
+    assert err is not None
+    assert err.count('"firecrawl"') == 1
+    assert err.count('"ask_agent"') == 1
+
+
+def test_normalize_list_name_error_does_not_leak_python_repr():
+    """The rejected value must not be rendered as a Python list repr.
+
+    ``'['ask_agent', 'firecrawl']' is not a known tool name`` looked like a broken
+    tool name; the split entries make the shape unambiguous instead.
+    """
+    _entries, err = normalize_tool_call_entries(
+        {"calls": [{"name": ["ask_agent", "firecrawl"], "arguments": {}}]}
+    )
+    assert "['ask_agent'" not in err
+    assert "not a known tool name" not in err
 
 
 # ---------------------------------------------------------------------------

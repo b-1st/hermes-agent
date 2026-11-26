@@ -138,6 +138,68 @@ def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str
         return None
 
 
+def _collect_name_candidates(raw_name: Any) -> list[str]:
+    """Every tool-name-shaped string inside a malformed name slot.
+
+    A model that puts several tools where one belongs does not always use a bare
+    list — it also wraps them (``{"item": ["a", "b"]}``). Collect the strings from
+    either shape so the error can name them.
+    """
+    if isinstance(raw_name, str):
+        return [raw_name] if raw_name.strip() else []
+    if isinstance(raw_name, (list, tuple)):
+        found: list[str] = []
+        for item in raw_name:
+            found.extend(_collect_name_candidates(item))
+        return found
+    if isinstance(raw_name, dict):
+        found = []
+        for value in raw_name.values():
+            found.extend(_collect_name_candidates(value))
+        return found
+    return []
+
+def _list_name_error(raw_name: Any, position: int) -> str:
+    """Rejection for a list/dict in the tool-name slot of a ``tool_call`` entry.
+
+    The tool name is one string; the target of that tool (a bot profile, a file, a
+    query) belongs in ``arguments``. Saying so, and echoing the entries as separate
+    calls, is what stops a model from re-sending the identical malformed batch — the
+    generic "not a known tool name" answer leaves the mistake invisible.
+    """
+    entries = _collect_name_candidates(raw_name)
+    if entries:
+        # One array, one entry per tool. Showing two separate {"calls":[...]} blocks
+        # was itself a wrong shape (a second batch, not one batch), so the example
+        # has to be a single valid payload.
+        # Dedup: a wrapped list can surface the same tool twice
+        # (``[{"item": ["a", "b"]}, "b"]``); echoing it twice would tell the model to
+        # call one tool twice.
+        seen: set[str] = set()
+        unique: list[str] = []
+        for e in entries:
+            if e not in seen:
+                seen.add(e)
+                unique.append(e)
+        split = ", ".join(
+            f'{{"name": {json.dumps(e)}, "arguments": {{...}}}}'
+            for e in unique
+        )
+        return (
+            f"tool_call calls[{position}].name must be a single tool name string, not a "
+            f"{type(raw_name).__name__}. "
+            f"Each tool needs its own entry in the same calls array: "
+            f"{{\"calls\": [{split}]}}. "
+            "Arguments (a target name, path, query) belong in 'arguments', not in 'name'."
+        )
+    return (
+        f"tool_call calls[{position}].name must be a single tool name string. "
+        "Use one entry per tool: "
+        "{\"calls\":[{\"name\":\"<tool>\",\"arguments\":{...}}]}. "
+        "Arguments (a target name, path, query) belong in 'arguments', not in 'name'."
+    )
+
+
 def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Normalize ``tool_call`` arguments into a ``calls[]`` list of entries.
 
@@ -169,7 +231,16 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
     for position, raw in enumerate(raw_calls):
         if not isinstance(raw, dict):
             return [], f"tool_call calls[{position}] must be an object with 'name' and 'arguments'"
-        name = str(raw.get("name") or "").strip()
+        raw_name = raw.get("name")
+        if isinstance(raw_name, (list, tuple, dict)):
+            # A list/dict in the tool-name slot is the single most common malformed
+            # ``tool_call``: the model puts several tools (or one tool plus its target)
+            # where exactly one tool name belongs. Coercing it to a string produced
+            # "'[...]' is not a known tool name", which hides the real mistake and
+            # sends the model into a retry loop of the same malformed call.
+            # Name the slot, show the valid shape, and echo the entries to split.
+            return [], _list_name_error(raw_name, position)
+        name = str(raw_name or "").strip()
         if not name:
             return [], f"tool_call calls[{position}] requires a 'name'"
         if name in BRIDGE_TOOL_NAMES:
